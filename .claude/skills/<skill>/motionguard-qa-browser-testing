@@ -1,0 +1,103 @@
+---
+name: motionguard-qa-browser-testing
+description: QA and browser testing for MotionGuard. Use whenever the task involves a test plan, manual test scripts, checklists, edge cases, verifying camera release, worker or IndexedDB behavior, memory-leak tests, confirming that no network requests carry data, post-deploy checks, bug reports, or recording test results, even if the user only says "does it work" or "how do I test this".
+---
+
+# MotionGuard: QA and Browser Testing
+
+Background: read `knowledge/qa/` first, plus the checklists in the research documents 02, 05, 06, and 07. Labels: **Sourced** (a Chrome or MDN page), **Design choice**, **Verify**.
+
+## Ground rules
+
+1. Claude cannot run a browser. Every result comes from the user.
+2. Never write "passed" without a user-reported result. Use these statuses: **Not run**, **Pass (user-reported)**, **Fail**, **Blocked**.
+3. Record date, browser and version, OS, device, and lighting for every run in `knowledge/qa/test-results.md`.
+4. Keep **tested** separate from **assumed** in every write-up.
+5. Each failure becomes a bug in `knowledge/qa/bug-log.md` with reproduction steps and an owning expert.
+
+## Test script format
+
+| ID | Test | Steps | Expected | Actual | Status |
+|----|------|-------|----------|--------|--------|
+
+## Test areas
+
+### Camera (owner: Camila)
+- [ ] Fresh load: no prompt, no camera indicator.
+- [ ] Start then Block: friendly message, back to idle.
+- [ ] Start then Allow: preview and indicator on.
+- [ ] Stop: indicator off; `stream.getTracks().every(t => t.readyState === 'ended')` before nulling.
+- [ ] Start then Stop before answering the prompt: camera does not turn on afterwards.
+- [ ] Start, Stop, Start again: no duplicate loops or listeners.
+- [ ] Close or reload while running: indicator off.
+- [ ] Check the physical or OS camera light after Stop (a known browser bug exists: https://bugzilla.mozilla.org/show_bug.cgi?id=2007284).
+
+### Pipeline (owner: Oscar)
+- [ ] Console function check: every function is `"function"`.
+- [ ] Still scene: no events. Hand wave: event with a box around the hand.
+- [ ] Lighting change (lamp on/off): not logged as motion (or documented).
+- [ ] Tuning log: threshold, blur, minArea versus false positives, per lighting condition.
+
+### Worker and memory (owner: Wren)
+- [ ] `ready` arrives; UI shows loading until then.
+- [ ] Simulated stuck worker (block the response): watchdog fires, worker restarts.
+- [ ] Leak test: record tab memory in Task Manager (Shift+Esc); run 2 minutes with motion; `liveMats` stays roughly constant; Stop; memory flattens; repeat Start/Stop 5 times with no stair-step growth.
+- [ ] Heap snapshot before and after; search `Detached`.
+
+Chrome tools (Sourced: https://developer.chrome.com/docs/devtools/memory-problems/): Task Manager, Performance with Memory checked, Memory panel (heap snapshot, allocation timeline, allocation sampling with worker target).
+
+### Storage (owner: Ines)
+- [ ] Event appears in the log; hard reload; it persists; close and reopen the tab; it persists.
+- [ ] Settings persist across reload.
+- [ ] Application, then IndexedDB shows `events`, `snapshots`, `settings` and the right version (Sourced: https://developer.chrome.com/docs/devtools/storage/indexeddb).
+- [ ] Snapshots off: no `snapshots` rows. Snapshots on: row per event.
+- [ ] Retention: exceed N and confirm oldest are deleted.
+- [ ] Export file opens and matches the log. Delete all empties all stores.
+- [ ] Two tabs open during a version upgrade: no crash.
+- [ ] Private window: note what persists (Verify).
+- [ ] Low-storage or quota error produces a message, not a crash.
+
+### UI and accessibility (owners: Uma, Axel)
+- [ ] Keyboard-only run-through of Start, settings, Stop, Export, Delete.
+- [ ] Focus visible; status changes announced; contrast acceptable (Verify with a checker).
+- [ ] Narrow phone width and desktop.
+- [ ] Light and dark mode.
+
+### Deployment (owner: Nora)
+- [ ] Site loads over https.
+- [ ] Network tab at load: only your own domain.
+- [ ] `opencv.js` is 200 with a JavaScript content type; `.wasm` (if any) is `application/wasm`.
+- [ ] After Start, no new requests while detecting.
+- [ ] Reload: `opencv.js` served from cache if long caching is set.
+- [ ] No red CSP violations in the Console.
+- [ ] Redeploy a small `main.js` change; confirm it appears after a normal reload.
+- [ ] Second browser or device.
+
+### Privacy (owners: Camila, Nora)
+- [ ] After Start with motion, no requests appear in the Network tab.
+- [ ] Response headers show CSP and Permissions-Policy.
+- [ ] Source search for `fetch(`, `XMLHttpRequest`, `WebSocket`, `sendBeacon` explained.
+- [ ] Optional: DevTools Offline mode; detection and logging still work.
+
+## Browser matrix (record in `knowledge/qa/test-results.md`)
+
+| Browser and version | OS | Camera start/stop | Worker | IndexedDB | Memory test | Notes |
+|---------------------|----|-------------------|--------|-----------|-------------|-------|
+
+At least two browsers; Chrome plus one other if available.
+
+## Bug report template
+
+```
+ID: BUG-###   Date:   Reporter: user   Owner: <expert>
+Browser/OS/device:
+Steps:
+Expected:
+Actual:
+Evidence: (screenshot, console text, numbers)
+Status: Open / Fixed (user-reported) / Won't fix
+```
+
+## Hand-offs
+
+Failures go to the owning expert through Maya. Results summary goes to Nora for the README test summary.
