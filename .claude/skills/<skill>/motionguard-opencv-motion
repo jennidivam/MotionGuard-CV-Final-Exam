@@ -1,0 +1,110 @@
+---
+name: motionguard-opencv-motion
+description: OpenCV.js motion detection for MotionGuard. Use whenever the task involves frame differencing, grayscale, Gaussian blur, absdiff, thresholding, morphology (dilate, erode, morphologyEx), findContours, contourArea, boundingRect, tuning sensitivity, false positives from lighting, or checking which cv functions an opencv.js build exposes, even if the user only says "detect motion" or "draw boxes".
+---
+
+# MotionGuard: OpenCV.js Motion Detection
+
+Background and sources: read `knowledge/opencv/01-motion-detection-pipeline.md` first. Claims below are labeled **Sourced**, **Design choice**, or **Verify**. Nothing here has been run.
+
+## Pipeline
+
+| # | Step | Function | Why |
+|---|------|----------|-----|
+| 1 | Pixels to Mat | `cv.matFromImageData(imageData)` (worker) or `cv.imread(canvas)` (main thread) | OpenCV works on Mats |
+| 2 | Grayscale | `cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY)` | One channel is cheaper and less noisy |
+| 3 | Blur | `cv.GaussianBlur(src, dst, new cv.Size(k, k), 0, 0, cv.BORDER_DEFAULT)` | Suppresses sensor noise; `k` must be odd |
+| 4 | Difference | `cv.absdiff(prev, curr, diff)` | Per-pixel change |
+| 5 | Threshold | `cv.threshold(diff, mask, T, 255, cv.THRESH_BINARY)` | Yes/no mask |
+| 6 | Morphology | `cv.getStructuringElement`, `cv.dilate`, `cv.morphologyEx` | Join fragments, remove specks |
+| 7 | Contours | `cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)` | Group white pixels |
+| 8 | Filter | `cv.contourArea(c) >= minArea` | Ignore small regions |
+| 9 | Box | `cv.boundingRect(c)` | Rectangle to draw and log |
+| 10 | Decide | your JS: area ratio plus cooldown | One gesture is one event |
+
+## Facts from the OpenCV.js documentation (Sourced)
+
+- Contours are found on a binary image; the object must be white on a black background. The source image is not modified since OpenCV 3.2. `CHAIN_APPROX_SIMPLE` drops redundant points. (Contours tutorial: https://docs.opencv.org/5.0/js_tutorials/js_imgproc/js_contours/js_contours_begin/js_contours_begin.html)
+- `GaussianBlur(src, dst, ksize, sigmaX, sigmaY = 0, borderType)` is a low-pass filter. (https://docs.opencv.org/5.x/dd/d6a/tutorial_js_filtering.html)
+- Morphology functions `erode`, `dilate`, `morphologyEx`, `getStructuringElement` are applied to binary images. Opening is erosion then dilation (removes noise). Closing is dilation then erosion (fills holes). (https://docs.opencv.org/3.4.20/d4/d76/tutorial_js_morphological_ops.html, https://docs.opencv.org/4.x/d9/d61/tutorial_py_morphological_ops.html)
+- Every `cv.Mat` must be `.delete()`d; `matVector.get(i)` returns a Mat that also needs deleting. (https://docs.opencv.org/4.x/de/d06/tutorial_js_basic_ops.html)
+
+## Verify before use
+
+`absdiff`, `threshold`, `contourArea`, `boundingRect`, and `accumulateWeighted` were not confirmed on a JavaScript documentation page, and builds can expose a subset. Have the user run this after OpenCV.js loads, and record the result in `knowledge/opencv/function-check.md`:
+
+```js
+['cvtColor','GaussianBlur','absdiff','threshold','getStructuringElement',
+ 'dilate','erode','morphologyEx','findContours','contourArea','boundingRect',
+ 'matFromImageData','accumulateWeighted'].map(n => [n, typeof cv[n]]);
+```
+
+Every value should be `"function"`. If not, choose another build or replace that step.
+
+## Differencing choices (Design choice)
+
+- **Previous-frame differencing:** simplest; detects change; a person who stops moving vanishes from the mask.
+- **Running-average background** (`accumulateWeighted`): steadier against slow lighting drift; holds a still intruder longer. Verify availability.
+
+## Starting parameters (heuristics; tune on the user's camera and log results)
+
+| Parameter | Start | Effect |
+|-----------|-------|--------|
+| Processing size | about 320x240 | Faster |
+| Rate | 5 to 10 fps | Saves CPU |
+| Blur kernel | 15 to 21 (odd) | Larger means fewer false positives |
+| Threshold | 20 to 30 | Lower means more sensitive |
+| Dilate iterations | 2 | Joins fragments |
+| `minArea` | about 0.5 to 1% of frame | Ignores specks |
+| Cooldown | 3 to 5 s | Avoids event spam |
+
+## False positives (Design choice)
+
+- Skip the first frame and the first 1 to 2 s after Start.
+- If roughly 60 to 70% of the frame changed at once, treat it as a lighting change, not motion.
+- Flicker, screen glow, fans, curtains: document and let the user raise the threshold.
+
+## Cleanup rules
+
+1. Per-frame Mats live in one function, freed in `finally`.
+2. Long-lived Mats (previous frame, kernel) are held in one `state` object and replaced by delete-then-clone.
+3. `contours.get(i)` is deleted inside the loop.
+4. `new cv.Size`, `new cv.Point` are plain wrappers; **Verify** in the user's build if memory grows.
+
+## Sketch (ILLUSTRATIVE, UNTESTED)
+
+```js
+function processFrame(imageData, state, p) {
+  const src = cv.matFromImageData(imageData);
+  const gray = new cv.Mat(), blur = new cv.Mat(), diff = new cv.Mat();
+  const mask = new cv.Mat(), dilated = new cv.Mat();
+  const contours = new cv.MatVector(), hierarchy = new cv.Mat();
+  const boxes = []; let area = 0;
+  try {
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, blur, new cv.Size(p.blur, p.blur), 0, 0, cv.BORDER_DEFAULT);
+    if (!state.prev) { state.prev = blur.clone(); return { boxes, area, ratio: 0 }; }
+    cv.absdiff(state.prev, blur, diff);
+    cv.threshold(diff, mask, p.threshold, 255, cv.THRESH_BINARY);
+    cv.dilate(mask, dilated, state.kernel, new cv.Point(-1, -1), p.dilateIter);
+    cv.findContours(dilated, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    for (let i = 0; i < contours.size(); i++) {
+      const c = contours.get(i);
+      const a = cv.contourArea(c);
+      if (a >= p.minArea) { const r = cv.boundingRect(c); boxes.push({x:r.x,y:r.y,w:r.width,h:r.height}); area += a; }
+      c.delete();
+    }
+    state.prev.delete(); state.prev = blur.clone();
+    return { boxes, area, ratio: area / (src.cols * src.rows) };
+  } finally {
+    [src, gray, blur, diff, mask, dilated, hierarchy].forEach(m => m.delete());
+    contours.delete();
+  }
+}
+```
+
+## Hand-offs
+
+- Worker wiring, message protocol, memory counter: Wren (`motionguard-wasm-workers`).
+- Saving events: Ines (`motionguard-indexeddb`).
+- Test results and tuning log: Quinn (`motionguard-qa-browser-testing`).
