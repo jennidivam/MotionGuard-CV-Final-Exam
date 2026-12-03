@@ -1,0 +1,89 @@
+---
+name: motionguard-netlify-deploy
+description: Netlify static deployment and documentation for MotionGuard. Use whenever the task involves deploying, the _headers file, MIME types for opencv.js or .wasm, cache headers, CSP, Permissions-Policy, repository layout, post-deploy checks, stale files after a redeploy, or writing the README, even if the user only says "put it online" or "write the readme".
+---
+
+# MotionGuard: Netlify Deployment and Documentation
+
+Background: read `knowledge/deploy-docs/05-netlify-deployment.md` first. Labels: **Sourced**, **Design choice**, **Verify**. Nothing has been deployed or tested by Claude. There is no build step, no functions, and no backend.
+
+## Layout (Design choice)
+
+```
+motionguard/
+├─ index.html
+├─ css/app.css
+├─ js/ main.js, db.js, worker.js
+├─ vendor/opencv-4.13.0/opencv.js   (self-hosted; add the .wasm if your build has one)
+├─ _headers
+├─ docs/expert-roster.md
+├─ .claude/ agents/, skills/        CLAUDE.md
+└─ README.md
+```
+
+Deploy by connecting the repository (Git route) or by uploading the folder through Netlify's web UI. **Verify** Netlify's current UI steps; they were not retrieved. A third-party guide describes the general Git pattern (import from Git, pick the repo, accept defaults, push to redeploy): https://devscard.gitbook.io/docs/setup-guide
+
+**Verify:** the OpenCV.js tutorial documents the URL pattern `https://docs.opencv.org/{VERSION}/opencv.js` (https://docs.opencv.org/5.0/js_tutorials/js_setup/js_usage/js_usage.html); confirm the 4.13.0 file exists, check its size against Netlify limits, and whether it embeds its Wasm.
+
+## `_headers` facts (Sourced: https://docs.netlify.com/manage/routing/headers/)
+
+A plain-text `_headers` file in the publish directory sets custom headers; a path line has indented headers beneath it; wildcards work; same-name headers are combined. Netlify ignores some headers it must control (for example `Content-Length`, `Content-Encoding`, `Server`); `Content-Type` was not in the list retrieved. Headers apply only to files Netlify serves from its own store, not to proxies or functions.
+
+## MIME types
+
+`opencv.js` and `worker.js`: JavaScript. `.wasm`: **`application/wasm` exactly**; streaming instantiation rejects other types (Sourced: https://www.w3.org/TR/2024/WD-wasm-web-api-2-20241206/). Netlify's default for `.wasm` was not retrieved; verify and set explicitly.
+
+## Starter `_headers` (ILLUSTRATIVE, UNTESTED)
+
+```
+/vendor/*.wasm
+  Content-Type: application/wasm
+
+/vendor/opencv-4.13.0/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/*
+  Permissions-Policy: camera=(self), microphone=(), geolocation=()
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'
+```
+
+- **Sourced:** the `camera=(self)` form is on MDN's getUserMedia page.
+- **Verify:** the CSP, especially `'wasm-unsafe-eval'`, whether `opencv.js` needs `'unsafe-eval'` or `blob:` workers, and inline styles/scripts. Start with `Content-Security-Policy-Report-Only`, watch the Console, fix violations, then switch to enforcing.
+- A strict `connect-src 'self'` stops the page from sending data to another origin even if code tried; it does not stop the host from logging ordinary requests.
+
+## Caching
+
+**Sourced:** Netlify treats static assets as cacheable at its edge and invalidates them on each deploy; dynamic responses are not cached by default (https://docs.netlify.com/build/caching/caching-overview). web.dev describes Netlify's browser default as revalidate-every-time and recommends long caching only for versioned URLs (https://web.dev/articles/love-your-cache).
+
+**Design choice:** keep defaults for your own files (`index.html`, `main.js`, `worker.js`, CSS) so redeploys show up. Long immutable cache only for the versioned OpenCV path; change the folder name if the file ever changes. A future service worker would add another cache layer that can serve stale files.
+
+## Verify after deploy
+
+```bash
+curl -sI https://YOUR-SITE.netlify.app/vendor/opencv-4.13.0/opencv.js | grep -i -E "^(HTTP|content-type|cache-control|content-length)"
+```
+Or DevTools, Network, click the file, Response Headers.
+
+- [ ] https site; camera prompt works after Start.
+- [ ] Network at load: only your own domain.
+- [ ] JavaScript content type for scripts; `application/wasm` for any `.wasm`.
+- [ ] No new requests after Start.
+- [ ] No CSP violations in the Console.
+- [ ] A small `main.js` change appears after redeploy and normal reload (if not: hard reload, Disable cache, check Application, Service Workers).
+
+## README outline (Nora writes; facts come from `test-results.md`)
+
+1. What MotionGuard is, and what it is not (detects pixel change, not people).
+2. Privacy statement and how to verify it (Network tab, CSP).
+3. How to run locally (serve over localhost, not by double-clicking, for the camera and worker; Verify per browser) and how to deploy.
+4. Architecture: main thread, worker, IndexedDB (short diagram).
+5. Settings and how detection is tuned.
+6. Limitations and responsible use.
+7. Test summary: what was tested on which browsers and devices, and what was not.
+8. Sources (links as listed in the research README).
+
+## Hand-offs
+
+CSP problems that need code changes: Maya. Test results for the README: Quinn. Privacy notice text: Axel.
