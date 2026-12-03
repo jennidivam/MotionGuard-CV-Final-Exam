@@ -1,0 +1,107 @@
+---
+name: motionguard-webcam-privacy
+description: Webcam lifecycle and privacy for MotionGuard. Use whenever the task involves getUserMedia, camera permission, the Start and Stop buttons, releasing camera tracks, NotAllowedError or other camera errors, the video-to-canvas frame loop, the camera indicator light, Permissions-Policy, or any question about what data leaves the device, retention, consent, or responsible use, even if the user only says "turn on the camera" or "is it private".
+---
+
+# MotionGuard: Webcam Lifecycle and Privacy
+
+Background and sources: read `knowledge/media/02-webcam-getusermedia-lifecycle.md` and the privacy document in `knowledge/ux-a11y/` or `knowledge/deploy-docs/` first. Labels: **Sourced**, **Design choice**, **Verify**. Nothing here has been run. This is engineering guidance, not legal advice.
+
+## Facts (Sourced: https://developer.mozilla.org/docs/Web/API/MediaDevices/getUserMedia)
+
+- `getUserMedia` prompts for permission and returns a Promise for a `MediaStream`.
+- Only in secure contexts (HTTPS, localhost, file:). Otherwise `navigator.mediaDevices` is `undefined` and use throws `TypeError`. Netlify serves HTTPS.
+- The Promise can stay pending forever if the user ignores the prompt.
+- Browsers must ask at least the first time and must show a camera-in-use indicator.
+- Errors: `NotAllowedError`, `NotFoundError`, `NotReadableError`, `OverconstrainedError`, `AbortError`, `TypeError`.
+- `MediaStreamTrack.stop()` makes the track `ended` immediately (no `ended` event for that call); the source stops once no track uses it. MDN's example stops all tracks and sets `srcObject = null`. (https://developer.mozilla.org/docs/Web/API/MediaStreamTrack/stop)
+- `Permissions-Policy: camera=(self)` is the documented header form.
+
+## State machine (Design choice)
+
+`idle` to `requesting` (after Start click) to `running` to `stopping` to `idle`. Errors return to `idle` with a message.
+
+## Start (ILLUSTRATIVE, UNTESTED)
+
+```js
+let stream = null, wantRunning = false;
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true; wantRunning = true; setState('requesting');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      video: { width:{ideal:640}, height:{ideal:480}, facingMode:'user' },
+      audio: false
+    });
+    if (!wantRunning) { s.getTracks().forEach(t => t.stop()); return; } // Stopped while pending
+    stream = s; video.srcObject = s; await video.play();
+    s.getVideoTracks()[0].addEventListener('ended', onTrackEnded);
+    setState('running'); startFrameLoop();
+  } catch (err) { wantRunning = false; setState('idle'); showCameraError(err); }
+});
+```
+
+Rules: never call `getUserMedia` at load or on a timer; `audio: false` always; give the user a Cancel/Stop while waiting; **Verify** `muted` and `playsInline` on the `<video>` for mobile.
+
+## Stop (ILLUSTRATIVE, UNTESTED)
+
+```js
+function stopCamera() {
+  wantRunning = false; stopFrameLoop();
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  video.pause(); video.srcObject = null; setState('idle');
+}
+stopBtn.addEventListener('click', stopCamera);
+window.addEventListener('pagehide', stopCamera);
+```
+
+Also handle track `ended` (unplugged camera or revoked permission) by returning to `idle`.
+
+**Edge case (Sourced as a bug report only):** a closed Mozilla bug describes a macOS Firefox case where the camera light stayed on after all tracks ended. (https://bugzilla.mozilla.org/show_bug.cgi?id=2007284) Always check the camera light after Stop on each demo browser.
+
+## Frame loop (Design choice)
+
+Hidden `<video>`, small canvas, throttled to about 5 to 10 fps, one frame in flight to the worker (see `motionguard-wasm-workers`). Draw the preview and boxes on a separate visible canvas.
+
+## Error messages (hand copy to Axel to polish)
+
+| Error | Plain message |
+|-------|---------------|
+| `NotAllowedError` | Camera access was blocked. You can allow it in your browser's site settings, then press Start again. |
+| `NotFoundError` | No camera was found. Connect one and try again. |
+| `NotReadableError` | The camera could not start. Another app may be using it. |
+| `OverconstrainedError` | This camera cannot provide the requested size. Try again with default settings. |
+| `TypeError` | The camera needs a secure (https) page. |
+| other | Something went wrong starting the camera. |
+
+## Privacy requirements (Design choice; platform facts Sourced above)
+
+| Principle | Implementation |
+|-----------|----------------|
+| Consent first | Camera only after Start |
+| No transmission | No `fetch`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`; no analytics, fonts, or CDN scripts |
+| Enforced, not promised | CSP with `connect-src 'self'` and `Permissions-Policy: camera=(self)` (see `motionguard-netlify-deploy`) |
+| Visible status | In-app "Camera ON" banner plus a Stop button |
+| Minimization | Metadata by default; snapshots opt-in and off by default |
+| Retention | Prune to N events; one-click delete-all; export |
+| No video | Never store or upload video; hold a frame only for one processing cycle |
+| Honest labels | MotionGuard detects pixel change, not people; not a security or safety system; no face recognition |
+
+## Remaining risks (Design choice)
+
+Local data is not encrypted by the app (shared profiles, malware, extensions); XSS could read the stream or the log; best-effort storage can be evicted; rare browser camera bugs; third-party scripts are a supply-chain risk (self-host a pinned `opencv.js`). A web host serving the files may still keep ordinary request logs (Verify its terms); do not claim more than "no webcam frames or detection data are sent to any server".
+
+## Responsible use
+
+The camera can capture other people. Tell users to point it only where they have the right to record, never hide the indicator or run silently, and check local rules. MotionGuard uses no audio.
+
+## Proving "no transmission" (for the demo)
+
+1. Network tab: after load, only your own domain appears.
+2. Press Start and create motion: no new requests.
+3. Show the CSP and Permissions-Policy response headers.
+4. Search the source for `fetch(`, `XMLHttpRequest`, `WebSocket`, `sendBeacon`, `http://`, `https://` and explain each hit.
+5. Optional: Offline mode in DevTools; detection still works.
+
+## Hand-offs
+
+- Frame processing: Wren and Oscar. Messages and microcopy: Axel. Tests: Quinn.
