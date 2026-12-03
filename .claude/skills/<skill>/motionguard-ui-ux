@@ -1,0 +1,77 @@
+---
+name: motionguard-ui-ux
+description: UI and UX design for MotionGuard's static front end. Use whenever the task involves page layout, the preview canvas and bounding boxes, buttons, settings sliders, the event log list, light and dark themes, CSS, first-run flow, microcopy, the privacy notice, keyboard navigation, focus, ARIA live regions, contrast, or reduced motion, even if the user only says "make it look better" or "is it accessible".
+---
+
+# MotionGuard: UI/UX and Accessibility
+
+Background: read `knowledge/ui/` and `knowledge/ux-a11y/` first. Labels: **Design choice** (all of this skill unless marked **Verify**). Nothing here has been run. Static HTML, CSS, and vanilla JavaScript only: no framework, no build step, no external fonts, icon libraries, or remote images.
+
+## Screen layout (text wireframe)
+
+```
+[ MotionGuard ]                       [ Camera: OFF | ON badge ]
++-------------------------------+  +--------------------------+
+| Live preview canvas           |  | Settings                 |
+| (boxes drawn over the video)  |  |  Sensitivity  [----o--]  |
+|                               |  |  Min size     [--o----]  |
+|  [ Start ]   [ Stop ]         |  |  Save snapshots  [ ] off |
++-------------------------------+  |  Keep last N   [ 200 ]   |
+| Status: Idle                  |  |  [Export] [Delete all]   |
++-------------------------------+  +--------------------------+
+| Activity log (newest first)
+|  12:04:31  motion  box 120x80   [view snapshot] [delete]
+|  ...
+| "MotionGuard keeps your camera on your device. ..."  (privacy notice)
+```
+
+## First-run flow
+
+1. Page loads: explanation and privacy notice visible; **no camera prompt**.
+2. User presses **Start**: status "Waiting for permission..."; Stop/Cancel available.
+3. Allowed: preview, "Camera ON" banner, status "Watching".
+4. Denied or missing: plain message (see `motionguard-webcam-privacy`), back to idle.
+5. User presses **Stop**: camera off, banner off, status "Stopped".
+
+## Visual rules
+
+- Colors and spacing as CSS variables on `:root`; redefine for dark mode under `@media (prefers-color-scheme: dark)`; set `color-scheme`.
+- System font stack only (for example `system-ui, sans-serif`).
+- Camera-on state: banner **and** badge **and** text, never color alone.
+- Bounding boxes: high-contrast stroke, 2 to 3 px, visible on both bright and dark scenes.
+- Responsive: one column on narrow screens; canvas scales with `max-width: 100%`.
+- Log thumbnails: object URLs, revoked when removed.
+
+## Microcopy
+
+Privacy notice (adapt):
+
+> **MotionGuard keeps your camera on your device.** The camera turns on only when you press Start and turns off when you press Stop. Video frames are analyzed in your browser and are never uploaded or sent anywhere. By default MotionGuard saves only the time and size of detected motion in this browser. Snapshots are saved only if you turn that option on. You can export or delete everything at any time. MotionGuard detects movement, not people, and is not a security or safety system.
+
+Status strings: "Idle", "Waiting for permission...", "Watching", "Motion detected", "Stopped", "Camera blocked", "No camera found", "Loading vision engine...". Settings labels in plain words (Sensitivity, Minimum size, Save snapshots, Keep last N events).
+
+## Accessibility checklist
+
+- [ ] Every control reachable and operable by keyboard; logical tab order; visible focus ring.
+- [ ] Buttons are `<button>` elements with text labels.
+- [ ] Status area is an ARIA live region (`role="status"` or `aria-live="polite"`); alerts for errors use `role="alert"`.
+- [ ] Sliders have labels and show their current value as text.
+- [ ] Information never relies on color alone.
+- [ ] Text contrast meets WCAG AA (Verify with a contrast checker); body text at least 16 px.
+- [ ] Respect `prefers-reduced-motion`: no flashing or animated alerts.
+- [ ] Canvas has a text alternative: the status line and log carry the same information.
+- [ ] Touch targets at least about 44 px.
+- [ ] Delete-all asks for confirmation.
+- [ ] Page language set (`<html lang="en">`); page title meaningful.
+
+## Settings behavior
+
+Sensitivity and minimum size map to threshold and `minArea` (Oscar defines the mapping). Persist settings in IndexedDB (Ines) and restore on load. Snapshots default off. Retention default is a modest N with a visible value.
+
+## Review loop
+
+Uma proposes layouts; Axel reviews against the checklist and microcopy; Quinn tests keyboard-only use and a screen reader (Verify which tools the user has). Record findings in `knowledge/ux-a11y/a11y-checklist.md`.
+
+## Hand-offs
+
+- Camera messages: Camila. Storage controls: Ines. Detection settings meaning: Oscar.
