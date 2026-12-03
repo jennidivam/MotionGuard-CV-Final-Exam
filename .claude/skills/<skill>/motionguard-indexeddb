@@ -1,0 +1,108 @@
+---
+name: motionguard-indexeddb
+description: IndexedDB storage for MotionGuard's local event log. Use whenever the task involves saving motion events, timestamps, snapshot Blobs, settings, database schema or version upgrades, onupgradeneeded, transactions, retention or pruning, export or delete-all, persistence after refresh, storage quota or eviction, or IndexedDB errors (VersionError, blocked, TransactionInactiveError, QuotaExceededError).
+---
+
+# MotionGuard: IndexedDB
+
+Background and sources: read `knowledge/indexeddb/04-indexeddb-storage.md` first. Labels: **Sourced**, **Design choice**, **Verify**. Nothing here has been run. Storage is local only: no sync, no server, no cloud.
+
+## What it is (Sourced)
+
+IndexedDB is a transactional, asynchronous browser database that stores structured data including files and Blobs, with indexes; anything structured-cloneable can be stored; it is same-origin and available in workers. (https://developer.mozilla.org/docs/IndexedDB)
+
+## Schema (Design choice). DB `motionguard`, version 1
+
+| Store | Key | Value | Indexes |
+|-------|-----|-------|---------|
+| `events` | `id` (auto-increment) | `{id, ts, durationMs, motionRatio, boxCount, maxBox, hasSnapshot, note}` | `by_ts` on `ts` |
+| `snapshots` | `eventId` | `{eventId, blob, mime, w, h, bytes}` | none |
+| `settings` | `key` | `{key:'config', threshold, blur, minArea, cooldownMs, saveSnapshots, retentionMax, schema:1}` | none |
+
+- `ts` is epoch milliseconds (`Date.now()`); format only for display.
+- Blobs live in `snapshots`, not in `events`, so listing the log stays cheap.
+- Snapshots are optional and **off by default** (privacy).
+- Never store video or raw frames. Never store `cv.Mat` objects (not cloneable).
+
+## Versioning (Sourced pattern: https://www.w3.org/TR/IndexedDB/)
+
+`indexedDB.open(name, version)` fires `upgradeneeded` when the stored version is lower. Branch on `event.oldVersion`. An upgrade waits for other connections to close, so listen for `versionchange` and close or reload.
+
+```js
+// ILLUSTRATIVE, UNTESTED
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('motionguard', 1);
+    req.onupgradeneeded = (e) => {
+      const db = req.result;
+      if (e.oldVersion < 1) {
+        const ev = db.createObjectStore('events', { keyPath:'id', autoIncrement:true });
+        ev.createIndex('by_ts', 'ts');
+        db.createObjectStore('snapshots', { keyPath:'eventId' });
+        db.createObjectStore('settings', { keyPath:'key' });
+      }
+      // if (e.oldVersion < 2) { ... }
+    };
+    req.onsuccess = () => { const db = req.result; db.onversionchange = () => db.close(); resolve(db); };
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('Upgrade blocked by another tab'));
+  });
+}
+```
+
+Rules: bump the version for every schema change; create or delete stores and indexes only in `onupgradeneeded`; opening with a lower version than stored gives `VersionError`.
+
+## Transactions
+
+**Sourced (W3C spec):** all requests succeeding commits the transaction; a failed request aborts it unless `preventDefault()` is called; observe `tx.onabort`/`tx.error`; a `readwrite` transaction can span stores.
+
+**Application:** save an event and its snapshot in **one** `readwrite` transaction over `['events','snapshots']`.
+
+```js
+// ILLUSTRATIVE, UNTESTED
+function saveEvent(db, meta, blobOrNull) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['events','snapshots'], 'readwrite');
+    const put = tx.objectStore('events').add({ ...meta, hasSnapshot: !!blobOrNull });
+    put.onsuccess = () => {
+      if (blobOrNull) tx.objectStore('snapshots').put({ eventId: put.result, blob: blobOrNull, mime: blobOrNull.type, bytes: blobOrNull.size });
+    };
+    tx.oncomplete = () => resolve(put.result);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+```
+
+**General knowledge, Verify in MDN:** a transaction auto-commits when no requests are pending, so do not `await` unrelated async work (like `canvas.toBlob`) inside it; create the Blob first. Treat `tx.oncomplete` as the commit signal.
+
+## Snapshots (Design choice / Verify)
+
+`canvas.toBlob(cb, 'image/jpeg', 0.7)` (Verify against MDN); downscale (about 320x240); show with `URL.createObjectURL` and call `URL.revokeObjectURL` when done.
+
+## Persistence and eviction (Sourced)
+
+Data survives reloads. Storage is best-effort by default: the browser can evict it under pressure without asking. `navigator.storage.persist()` requests persistent storage, `persisted()` checks, `estimate()` reports usage. Quotas are per origin. Catch `QuotaExceededError`. (https://developer.mozilla.org/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria, https://developer.mozilla.org/docs/Web/API/Storage_API, https://web.dev/articles/storage-for-the-web, https://web.dev/articles/persistent-storage)
+
+Design choices: call `persist()` only from a user action ("Keep my log safe") and say what it does; provide **Export** (JSON/CSV), per-event delete, and **Delete all**; prune to `retentionMax` after each insert (cursor on `by_ts`); tell users private windows may discard data (Verify).
+
+## Error table (general knowledge; Verify)
+
+| Error | Meaning | Fix |
+|-------|---------|-----|
+| `VersionError` | Requested version lower than stored | Correct version or delete DB while developing |
+| `blocked` | Another tab holds the old version | Close tabs; close on `versionchange` |
+| `NotFoundError` (store) | Store never created because version not bumped | Bump version |
+| `TransactionInactiveError` | Request after auto-close | Finish async work before the transaction |
+| `ConstraintError` | Duplicate key or unique index | `put` or fix key |
+| `DataCloneError` | Non-cloneable value | Store plain objects and Blobs |
+| `QuotaExceededError` | Storage full | Prune, shrink snapshots, tell user |
+
+## DevTools (Sourced: https://developer.chrome.com/docs/devtools/storage/indexeddb)
+
+Application, then IndexedDB: view databases, stores, indexes, entries. The panel does not update live (Refresh) and is not editable (use Snippets). Delete a row, clear a store, delete a database, or use Clear storage.
+
+## Hand-offs
+
+- Event definition and cooldown: Oscar and Maya.
+- UI for log, export, delete-all, retention: Uma and Axel.
+- Persistence and quota tests: Quinn.
