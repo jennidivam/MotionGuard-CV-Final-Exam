@@ -1,0 +1,93 @@
+---
+name: motionguard-wasm-workers
+description: WebAssembly and Web Worker design for MotionGuard. Use whenever the task involves loading opencv.js or its Wasm runtime, importScripts, cv readiness (onRuntimeInitialized or a Promise cv), worker message protocol, transferable ArrayBuffers, backpressure, a stuck or silent worker, worker.terminate(), application/wasm MIME type, or cv.Mat memory leaks, even if the user only says "the page freezes" or "memory keeps growing".
+---
+
+# MotionGuard: WebAssembly and Web Workers
+
+Background and sources: read `knowledge/wasm-worker/03-opencvjs-wasm-worker-memory.md` first. Labels: **Sourced**, **Design choice**, **Verify**. Nothing here has been run.
+
+## Why a worker (Sourced)
+
+Workers run scripts in a background thread so the UI stays responsive. They have no DOM access, communicate with `postMessage`/`onmessage`, and copy data (structured clone) unless it is transferred. `importScripts()` loads scripts synchronously; a load failure throws `NETWORK_ERROR` and stops later code. `worker.terminate()` kills the worker immediately. (https://developer.mozilla.org/en-US/Web/API/Web_Workers_API/Using_web_workers)
+
+## WebAssembly in one paragraph (Sourced)
+
+Wasm is a binary format for a sandboxed, memory-safe virtual machine and cannot touch the DOM directly. OpenCV.js is OpenCV C++ compiled with Emscripten to Wasm plus JS bindings. (https://webassembly.org/, https://developer.mozilla.org/docs/WebAssembly/Concepts)
+
+## Loading OpenCV.js
+
+- Self-host a pinned copy (for example `vendor/opencv-4.13.0/opencv.js`). No third-party requests.
+- Handle both readiness patterns (Sourced from the OpenCV.js usage tutorial, https://docs.opencv.org/5.0/js_tutorials/js_setup/js_usage/js_usage.html): a Promise-style `cv` that must be awaited, and `onRuntimeInitialized`.
+- **Verify** whether the downloaded build embeds the Wasm or loads a separate `.wasm`. If separate, it must be served as `application/wasm` (streaming instantiate rejects other types; https://www.w3.org/TR/2024/WD-wasm-web-api-2-20241206/).
+
+```js
+// ILLUSTRATIVE, UNTESTED. Worker side
+importScripts('../vendor/opencv-4.13.0/opencv.js');
+async function whenCvReady() {
+  if (typeof cv === 'undefined') throw new Error('opencv.js did not define cv');
+  if (cv instanceof Promise) { cv = await cv; return; }
+  if (cv.Mat) return;
+  await new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('cv init timeout')), 30000);
+    cv.onRuntimeInitialized = () => { clearTimeout(t); res(); };
+  });
+}
+```
+
+## Message protocol (Design choice)
+
+| Direction | Message | Payload |
+|-----------|---------|---------|
+| main to worker | `init` | params (blur, threshold, minArea, dilateIter) |
+| worker to main | `ready` | none |
+| main to worker | `frame` | `id, w, h, buf` (transferred) |
+| worker to main | `result` | `id, boxes, ratio, ms` |
+| worker to main | `error` | `message, id?` |
+| main to worker | `params` | updated settings |
+| main to worker | `dispose` | none (deletes `state.prev`, `state.kernel`) |
+
+## Transferring frames (Sourced)
+
+An `ArrayBuffer` can be transferred (zero-copy). Afterward the sender's buffer is detached (`byteLength` is 0). Typed arrays are not transferable; transfer their `.buffer`. (https://developer.mozilla.org/docs/Web/API/Web_Workers_API/Transferable_objects)
+
+```js
+// ILLUSTRATIVE, UNTESTED. Main thread
+const img = ctx.getImageData(0, 0, w, h);
+worker.postMessage({ type:'frame', id, w, h, buf: img.data.buffer }, [img.data.buffer]);
+```
+
+**Verify** that `new ImageData(...)` works inside the worker in the target browsers; alternative: `cv.matFromArray(h, w, cv.CV_8UC4, uint8Array)`.
+
+## Backpressure and watchdogs (Design choice)
+
+- One frame in flight: set `inFlight = true` on send, `false` on `result`/`error`; drop frames otherwise.
+- Timers: `ready` within about 30 s of `init`; `result` within about 2 to 3 s of each `frame`.
+- On timeout: show an error, `worker.terminate()`, create a new worker, send `init` again.
+- Handle `worker.onerror` and `worker.onmessageerror` and show the message. Wrap the worker's `onmessage` in `try/catch` and always reply with `result` or `error`.
+
+## Why every Mat must be deleted (Sourced + explanation)
+
+The OpenCV.js tutorials state that a `cv.Mat` must be deleted to free memory in Emscripten's heap. (https://docs.opencv.org/5.0/js_tutorials/js_setup/js_usage/js_usage.html, https://docs.opencv.org/4.x/de/d06/tutorial_js_basic_ops.html) Explanation (consistent with the sources): a JS Mat is a small wrapper; the pixels live in Wasm memory that the JS garbage collector does not free.
+
+Rules: delete everything created per frame in `finally`; keep long-lived Mats in one `state`; delete `matVector.get(i)` results in the loop; never delete twice or use after delete; delete `state` on `dispose`.
+
+## Debug counter (Design choice, ILLUSTRATIVE, UNTESTED)
+
+```js
+const live = new Set();
+const track = m => (live.add(m), m);
+const free  = m => { if (m && live.delete(m)) m.delete(); };
+// dev mode: postMessage({ type:'dbg', liveMats: live.size }) after each frame
+```
+`liveMats` should return to a small constant.
+
+## Leak diagnosis (Sourced tools, inference about limits)
+
+Task Manager (Shift+Esc), Performance panel with Memory checked, and the Memory panel (heap snapshot, allocation timeline, allocation sampling with a selectable worker target). (https://developer.chrome.com/docs/devtools/memory-problems/) **Verify (inference):** Mat pixel data lives in Wasm memory, so JS heap snapshots may understate an OpenCV leak. Task Manager and the live-Mat counter are better first signals. Terminating the worker discards its Wasm heap.
+
+## Hand-offs
+
+- Pipeline internals: Oscar (`motionguard-opencv-motion`).
+- Camera frames in: Camila (`motionguard-webcam-privacy`).
+- Leak and stuck-worker test runs: Quinn (`motionguard-qa-browser-testing`).
